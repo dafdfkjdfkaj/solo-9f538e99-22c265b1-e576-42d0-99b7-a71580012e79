@@ -92,6 +92,26 @@ th { color: var(--muted); font-weight: 600; }
 .badge.error { background: rgba(229,83,75,.15); color: var(--red); border: 1px solid var(--red); }
 
 .hex { color: var(--purple); word-break: break-all; }
+button.link {
+  background: none;
+  border: none;
+  color: var(--accent);
+  padding: 0;
+  font-size: 12px;
+  font-family: var(--mono);
+  text-decoration: underline;
+  cursor: pointer;
+}
+button.link:hover { color: #7aa8ff; }
+.prov-table th, .prov-table td { font-size: 12px; }
+#prov-summary {
+  background: #0d1322;
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-family: var(--mono);
+  line-height: 1.7;
+}
 .stream-box {
   border: 1px solid var(--card-border);
   border-radius: 8px;

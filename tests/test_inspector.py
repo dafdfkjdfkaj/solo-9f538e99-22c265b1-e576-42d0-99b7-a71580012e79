@@ -86,6 +86,44 @@ def test_truncated_input_marked():
     print("OK 截断输入被正确标记")
 
 
+def test_header_block_prefix_sign_bit():
+    """Base 的 S 位是第二字节最高位（0x80），后随 7 位前缀 Delta Base。"""
+    _, _, hb = _produce()
+    r = qi.parse_header_block(hb)
+    prefix = r.items[0]["detail"]
+    # 该产物引用了本批新插入的表项（Base < RIC），S 位应为 1
+    assert hb[1] & 0x80, "测试前提：样例头块 S 位为 1"
+    assert prefix["sign"] is True
+    assert prefix["delta_base"] == (hb[1] & 0x7F)
+    print("OK 头块前缀 S 位：", prefix)
+
+
+def test_huffman_bit_in_prefixed_strings():
+    """H 位紧邻长度前缀上方：01 H NameLen(5+) 中 H 是第 5 位（0x20）。"""
+    _, enc_bytes, _ = _produce()
+    r = qi.parse_encoder_stream(enc_bytes)
+    lit = next(i for i in r.items if i["name"] == "Insert With Literal Name")
+    # x-trace-id 经 Huffman 编码为 7 字节，H 位必须识别为 True
+    assert lit["detail"]["name"]["huffman"] is True
+    assert lit["detail"]["name"]["length"] == 7
+    print("OK 前缀字符串 H 位：Insert With Literal Name 的名字正确识别 Huffman")
+
+
+def test_items_carry_byte_ranges():
+    """解析条目带 [offset, end) 字节范围，且无缝衔接（来源查询的定位基础）。"""
+    settings, enc_bytes, hb = _produce()
+    for data, fn in [(settings, qi.parse_encoder_stream),
+                     (enc_bytes, qi.parse_encoder_stream),
+                     (hb, qi.parse_header_block)]:
+        r = fn(data)
+        pos = 0
+        for item in r.items:
+            assert item["offset"] == pos
+            pos = item["end"]
+        assert pos == len(data)
+    print("OK 解析条目字节范围无缝衔接")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

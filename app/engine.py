@@ -15,10 +15,15 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
 import pylsqpack
+
+from . import provenance
+from . import qpack_inspect as qi
 
 # 固定的动态表容量协商值。开场时通过 SETTINGS 向编码器通告，
 # 编码器 apply_settings 返回的 Set Dynamic Table Capacity 指令走编码器流。
@@ -45,6 +50,29 @@ class Chunk:
 
 
 @dataclass
+class EncoderInstr:
+    """编码器流上一条指令的档案（只增不减：表项淘汰后仍可回查原指令）。
+
+    原始字节全局只存这一份；各头块的引用列表只存 instr_id。
+    """
+
+    instr_id: int
+    name: str            # 指令名（来自 qpack_inspect 解析）
+    start: int           # 在编码器流上的字节范围 [start, end)
+    end: int
+    queued_tick: int
+    ref_stream: int | None
+    creates_entry: bool  # Insert*/Duplicate 才会创建动态表项
+    abs_index: int | None = None       # 创建的表项绝对索引（不创项则为 None）
+    entry_name: str | None = None      # 表项内容（由探测解码器还原，展示用）
+    entry_value: str | None = None
+    entry_size: int | None = None      # name+value+32；None = 尺寸未知
+    evicted_after_inserts: int | None = None  # 解码器完成该插入数时本表项已被淘汰
+    data: bytes = b""                  # 原始指令字节（唯一一份，按 instr_id 共享）
+    detail: dict = field(default_factory=dict)  # 解析细节（展示用）
+
+
+@dataclass
 class RequestStream:
     stream_id: int
     path: str
@@ -62,6 +90,15 @@ class RequestStream:
     created_tick: int | None = None
     # 各流实发字节统计（含头块在请求流上的字节）
     bytes_sent: int = 0
+    # —— 表项来源快照（头块收齐当拍写入，之后查询只读不重算）——
+    header_complete_tick: int | None = None
+    decoder_inserts_at_complete: int | None = None  # 收齐时解码器已完成插入数
+    hb_ric: int | None = None        # 还原后的 Required Insert Count
+    hb_base: int | None = None       # 还原后的绝对 Base
+    refs: list[dict[str, Any]] = field(default_factory=list)  # 动态表引用（含 instr_id）
+    refs_static: int = 0             # 静态表引用条数
+    refs_literal: int = 0            # 字面量字段条数
+    refs_error: str | None = None    # 还原失败原因（如无法解析）
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +115,9 @@ class RequestStream:
             "bytes_sent": self.bytes_sent,
             "recv_header_len": len(self.recv_header),
             "header_block_len": len(self.header_block),
+            "header_complete_tick": self.header_complete_tick,
+            "dynamic_refs": len(self.refs),
+            "refs_error": self.refs_error,
         }
 
 
@@ -102,6 +142,21 @@ class SimState:
     # 统计
     total_bytes_sent: int = 0
     settings_sent: bool = False
+    # —— 表项来源查询（provenance）所需的流级账本 ——
+    encoder_stream_total: int = 0   # 已排入编码器流的总字节数
+    encoder_recv_bytes: int = 0     # 解码器已收到的编码器流字节数（实时）
+    encoder_recv_by_tick: list[int] = field(default_factory=list)  # 每拍末累计
+    instructions: list[EncoderInstr] = field(default_factory=list)  # 只增不减
+    insert_ids: list[int] = field(default_factory=list)  # abs_index -> instr_id
+    insert_end_positions: list[int] = field(default_factory=list)  # 插入指令 end，升序
+    eviction_exact: bool = True     # 淘汰模型是否仍精确（探测失败则降级）
+    _table_model: deque = field(default_factory=deque)  # (abs_index, size) 在表项
+    _table_model_size: int = 0
+    _table_model_capacity: int = TABLE_CAPACITY
+    # 探测解码器：按编码器侧顺序离线重放指令流，只为还原新表项的名字/值
+    # （线上字节是 Huffman 编码的，展示解析器不做解压，尺寸必须精确）
+    _sizing_decoder: Any = None
+    _sizing_stream: int = 0  # 探测用的虚拟请求流 id
 
     def log_event(self, kind: str, message: str) -> None:
         self.event_log.append({"tick": self.tick, "kind": kind, "message": message})
@@ -120,6 +175,9 @@ class SimState:
             "event_log": self.event_log[-200:],
             "total_bytes_sent": self.total_bytes_sent,
             "settings_sent": self.settings_sent,
+            "encoder_stream_total": self.encoder_stream_total,
+            "encoder_recv_bytes": self.encoder_recv_bytes,
+            "instruction_count": len(self.instructions),
             "pending": {
                 str(sid): [
                     {"kind": c.kind, "label": c.label, "queued_tick": c.queued_tick,
@@ -144,10 +202,12 @@ def create_session(max_blocked: int, budget: int) -> SimState:
     decoder = pylsqpack.Decoder(TABLE_CAPACITY, max_blocked)
 
     state = SimState(max_blocked=max_blocked, budget=budget, encoder=encoder, decoder=decoder)
+    state._sizing_decoder = pylsqpack.Decoder(TABLE_CAPACITY, max_blocked)
 
     # SETTINGS 通告动态表容量/阻塞上限 -> 编码器产出 Set Dynamic Table Capacity
     settings_bytes = encoder.apply_settings(TABLE_CAPACITY, max_blocked)
     # 解码器侧本地同样知晓该协商参数（构造时已传入），无需线上字节。
+    _register_encoder_chunk(state, settings_bytes, ref_stream=None)
     state.pending.setdefault(ENCODER_STREAM_ID, []).append(
         Chunk("settings", "Set Dynamic Table Capacity (SETTINGS 协商)",
               settings_bytes, queued_tick=0)
@@ -170,6 +230,114 @@ def _encode_headers(raw_headers: list[tuple[str, str]]) -> list[tuple[bytes, byt
             raise EngineError("头字段值必须是字符串")
         encoded.append((name.encode("utf-8"), value.encode("utf-8")))
     return encoded
+
+
+# ---- 编码器指令档案（表项来源查询的基础数据，只增不减）----
+
+def _register_encoder_chunk(state: SimState, data: bytes,
+                            ref_stream: int | None) -> None:
+    """把一段即将排入编码器流的字节切分成指令档案。
+
+    字节范围是相对编码器流起点的绝对偏移；pylsqpack 只产出完整指令，
+    若解析异常则整段记为一条未知指令并让淘汰模型降级为不精确。
+    """
+    base = state.encoder_stream_total
+    # 探测解码器按编码器侧顺序离线重放（含 Set Capacity），供表项尺寸探测
+    state._sizing_decoder.feed_encoder(data)
+    parsed = qi.parse_encoder_stream(data)
+    covered = parsed.items and not parsed.error and not parsed.truncated \
+        and parsed.items[-1]["end"] == len(data)
+    if not covered:
+        state.instructions.append(EncoderInstr(
+            instr_id=len(state.instructions), name="未解析指令段",
+            start=base, end=base + len(data), queued_tick=state.tick,
+            ref_stream=ref_stream, creates_entry=False, data=data,
+            detail={"parse_error": parsed.error, "truncated": parsed.truncated}))
+        state.eviction_exact = False
+    else:
+        for item in parsed.items:
+            _register_instruction(state, base + item["offset"], base + item["end"],
+                                  item, data[item["offset"]:item["end"]], ref_stream)
+    state.encoder_stream_total += len(data)
+
+
+def _register_instruction(state: SimState, start: int, end: int,
+                          item: dict, raw: bytes, ref_stream: int | None) -> None:
+    name = item["name"]
+    detail = item["detail"]
+    creates = name.startswith("Insert") or name == "Duplicate"
+    instr = EncoderInstr(
+        instr_id=len(state.instructions), name=name, start=start, end=end,
+        queued_tick=state.tick, ref_stream=ref_stream, creates_entry=creates,
+        data=raw, detail=detail)
+    if name == "Set Dynamic Table Capacity" and detail.get("capacity") is not None:
+        if detail["capacity"] != state._table_model_capacity:
+            # 运行中改容量超出当前淘汰模型（本模拟台不会发生）
+            state.eviction_exact = False
+    if creates:
+        instr.abs_index = len(state.insert_ids)
+        _probe_entry(state, instr)
+        state.insert_ids.append(instr.instr_id)
+        state.insert_end_positions.append(end)
+        state.instructions.append(instr)
+        _model_insert(state, instr)
+    else:
+        state.instructions.append(instr)
+
+
+def _probe_block(ric: int) -> bytes:
+    """构造探测头块：RIC=ric、Base=RIC（S=0,Delta=0）、Indexed 动态表相对 0，
+    即引用绝对索引 ric-1 —— 正好是刚插入的那条表项。"""
+    enc = (ric % (2 * provenance.max_entries(TABLE_CAPACITY))) + 1
+    if enc < 255:  # 8 位前缀 varint
+        first = bytes([enc])
+    else:
+        rest = enc - 255
+        out = bytearray([255])
+        while rest >= 128:
+            out.append((rest & 0x7F) | 0x80)
+            rest >>= 7
+        out.append(rest)
+        first = bytes(out)
+    return first + b"\x00\x80"
+
+
+def _probe_entry(state: SimState, instr: EncoderInstr) -> None:
+    """用探测解码器还原新表项的名字/值（精确尺寸 = 名长+值长+32）。
+
+    探测失败不阻断模拟：淘汰模型降级为不精确，界面淘汰列显示“未知”。
+    """
+    try:
+        _, headers = state._sizing_decoder.feed_header(
+            state._sizing_stream, _probe_block(instr.abs_index + 1))
+        state._sizing_stream += 4
+        name, value = headers[0]
+        instr.entry_name = name.decode("utf-8", "replace")
+        instr.entry_value = value.decode("utf-8", "replace")
+        instr.entry_size = len(name) + len(value) + provenance.ENTRY_OVERHEAD
+    except Exception as exc:  # pragma: no cover - pylsqpack 自产字节不应失败
+        state.eviction_exact = False
+        _log(state, "error", f"表项尺寸探测失败（指令 #{instr.instr_id}）：{exc}")
+
+
+def _model_insert(state: SimState, instr: EncoderInstr) -> None:
+    """动态表淘汰模型：按编码器侧的完整插入序列推演 FIFO 淘汰。
+
+    查询时用“到所选拍末解码器已完成的插入数”对照 evicted_after_inserts，
+    即可回答该拍时表项是否已被淘汰；表项淘汰不影响指令档案留存。
+    """
+    if not state.eviction_exact:
+        return
+    if instr.entry_size is None:
+        state.eviction_exact = False
+        return
+    state._table_model.append((instr.abs_index, instr.entry_size))
+    state._table_model_size += instr.entry_size
+    while state._table_model_size > state._table_model_capacity and state._table_model:
+        old_abs, old_size = state._table_model.popleft()
+        state._table_model_size -= old_size
+        old = state.instructions[state.insert_ids[old_abs]]
+        old.evicted_after_inserts = instr.abs_index + 1
 
 
 def add_request(
@@ -209,6 +377,7 @@ def add_request(
     # 编码器指令先入队、头块后入队：真实实现里编码器也是先吐指令再吐头块，
     # 且二者在不同流上，调度顺序由调度器决定；同一请求的两段字节都带 ref_stream。
     if encoder_bytes:
+        _register_encoder_chunk(state, encoder_bytes, ref_stream=stream_id)
         state.pending.setdefault(ENCODER_STREAM_ID, []).append(
             Chunk("encoder_instr", f"编码器指令（流 {stream_id} {path}）",
                   encoder_bytes, queued_tick=state.tick, ref_stream=stream_id)
@@ -267,6 +436,7 @@ def _send_available(state: SimState, sid: int, remaining: int,
         if sid == ENCODER_STREAM_ID:
             # 编码器流允许指令分段到达，pylsqpack 内部缓存不完整指令。
             unblocked = state.decoder.feed_encoder(wire)
+            state.encoder_recv_bytes += take
             for rid in unblocked:
                 state.blocked.discard(rid)
                 _drain_resumed(state, rid)
@@ -277,6 +447,7 @@ def _send_available(state: SimState, sid: int, remaining: int,
             req.recv_header += wire
             req.bytes_sent += take
             if len(req.recv_header) >= len(req.header_block):
+                _snapshot_header_refs(state, req)
                 _try_decode(state, req)
 
         if not chunk.data:
@@ -292,6 +463,38 @@ def _stream_tag(sid: int) -> str:
     if sid == DECODER_STREAM_ID:
         return "decoder"
     return f"request/{sid}"
+
+
+def _snapshot_header_refs(state: SimState, req: RequestStream) -> None:
+    """头块收齐当拍：快照解码器已完成插入数，并还原动态表引用的绝对索引。
+
+    快照后查询只读结果，不重放旧拍；引用列表只存 instr_id，
+    指令字节在全局指令表里只存一份。
+    """
+    if req.header_complete_tick is not None:
+        return
+    req.header_complete_tick = state.tick
+    req.decoder_inserts_at_complete = bisect_right(state.insert_end_positions,
+                                                   state.encoder_recv_bytes)
+    try:
+        info = provenance.extract_refs(
+            req.header_block, req.decoder_inserts_at_complete,
+            provenance.max_entries(TABLE_CAPACITY))
+    except provenance.ProvenanceError as exc:
+        req.refs_error = str(exc)
+        _log(state, "error", f"流 {req.stream_id} 表项引用还原失败：{exc}")
+        return
+    req.hb_ric = info["ric"]
+    req.hb_base = info["base"]
+    req.refs_static = info["static_refs"]
+    req.refs_literal = info["literal_fields"]
+    refs = []
+    for r in info["refs"]:
+        abs_index = r["abs_index"]
+        # 被引用的指令必然已随编码入队（编码器先产指令后产头块），防御性判空
+        instr_id = state.insert_ids[abs_index] if abs_index < len(state.insert_ids) else None
+        refs.append({**r, "instr_id": instr_id})
+    req.refs = refs
 
 
 def _try_decode(state: SimState, req: RequestStream) -> None:
@@ -400,5 +603,7 @@ def advance_tick(state: SimState) -> dict[str, Any]:
         "encoder_paused": state.encoder_paused,
     }
     state.history.append(record)
+    # 每拍末快照：编码器流累计已收字节（表项来源查询按拍取数用）
+    state.encoder_recv_by_tick.append(state.encoder_recv_bytes)
     state.tick += 1
     return record

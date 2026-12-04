@@ -21,10 +21,45 @@
 | 解码器反馈送回编码器 | Section Acknowledgement / Insert Count Increment 字节进解码器流，占后续拍额度，`feed_decoder()` 回送 |
 | 各流交付拍 + 每拍实发字节 | 历史表逐拍展示：额度、实发、分流字节、本拍交付、仍在等待 |
 | 阻塞复现样例 | “载入阻塞复现样例”一键编排；`examples/reproduce_blocking.py` 可脚本复现 |
+| **头块表项来源查询** | 请求流列表点开已收齐的头块 → 第 4b 节面板：动态表引用还原为绝对索引，逐条列出创建该表项的编码器指令在编码器流上的字节范围、到所选拍末已收字节数、未入表/已入表（收齐拍）、是否已淘汰 |
 | Docker Compose 启动 | `docker compose up --build`，访问 http://localhost:8000 |
 
 另外内置 QPACK 字节解析器（`app/qpack_inspect.py`），可解析头块前缀（RIC/Base）、
 Indexed/Literal 字段表示、编码器四类指令、解码器三类反馈，页面第 8 节可直接粘 HEX 解析。
+
+## 头块表项来源查询（第 4b 节）
+
+网关维护者在头块等表项时，最关心“还缺哪段编码器指令”。点击请求流列表中已收齐头块
+一行的“表项来源 ▸”，面板回答这个问题：
+
+* **绝对索引还原**：头块收齐当拍，引擎快照解码器已完成的插入数，按 RFC 9204
+  §4.5.1 的回绕算法还原 Required Insert Count 与 Base，把块内相对/Post-Base 索引
+  换算成绝对索引——插入计数回绕（mod 2·MaxEntries）后仍指向原表项；
+* **任选观察拍**：从头块收齐当拍起任选一拍已结束的拍，查看创建各表项的指令在
+  编码器流上的字节范围 `[start, end)`，以及到该拍末该指令已收到的字节数；
+* **入表状态**：指令未收齐就标“未入表”，收齐才显示收齐拍（不剧透未来的拍）；
+* **淘汰可查**：指令日志只增不减，表项后来被挤出动态表，原指令字节、字节范围、
+  收齐拍仍然可查，淘汰状态按所选拍取数（在表/已淘汰）；
+* **快照语义**：面板开着也能继续推进模拟，回查结果仍按所选拍取数；查询只读
+  预建索引（每拍末编码器流累计字节、指令表、该请求的引用列表），不重放旧拍、
+  不扫描其他请求；
+* **字节共享**：多个头块（或同一头块的多个字段）引用同一条指令时，原始指令字节
+  全表只存一份，按 `instr_id` 引用，响应里也以 `instr_id` 去重。
+
+实现要点：
+
+* `app/engine.py` 维护编码器流账本：每条指令一份 `EncoderInstr` 档案（字节范围、
+  原始字节、创建的表项绝对索引），`encoder_recv_by_tick` 记录每拍末累计已收字节；
+* 表项尺寸（淘汰模型需要精确的名/值长度，而线上字节是 Huffman 编码的）由一个
+  **探测解码器**离线重放指令流、再用探测头块引用新表项还原得到；
+* `app/provenance.py` 负责 RIC 回绕还原、引用提取和按拍组装视图；
+* 新端点 `GET /api/header_block/<stream_id>/entries?tick=N`。
+
+顺带修复了展示解析器的两个位级 bug（此前会影响索引还原的正确性）：
+
+1. 头块前缀 Base 的 **S 位**应是第二字节最高位 `0x80`（原代码误用 `0x40`）；
+2. 带前缀字符串的 **H 位**紧邻长度前缀上方（原代码多加了固定位数，Huffman
+   标志恒为 False）。
 
 ## 实测得到的 ls-qpack 行为（pylsqpack 1.1.3）
 
@@ -60,9 +95,21 @@ python3 -m flask --app app.server run --host 0.0.0.0 --port 8000
 
 ```bash
 PYTHONPATH=. python3 tests/test_engine.py      # 10 项：阻塞/恢复/额度/反馈/上限回退/分片
-PYTHONPATH=. python3 tests/test_inspector.py   # 4 项：三类 QPACK 字节解析
+PYTHONPATH=. python3 tests/test_inspector.py   # 9 项：三类 QPACK 字节解析 + 位级回归
+PYTHONPATH=. python3 tests/test_provenance.py  # 10 项：表项来源查询（见下）
 PYTHONPATH=. python3 examples/reproduce_blocking.py  # 端到端阻塞复现脚本
 ```
+
+`tests/test_provenance.py` 覆盖本功能的验收点：
+
+* RIC 回绕还原（RFC 9204 §4.5.1.1 原文例子 + 一/两轮回绕 + 解码器落后场景）；
+* 阻塞流收齐当拍查为“未入表”，恢复后查到收齐拍，旧拍回查结果不变；
+* **指令跨拍**：budget=8 时指令分片到达，中间拍显示部分字节（与逐拍账本逐字节一致）；
+* **旧头块回查**：推进数十拍后按各所选拍取数互不干扰，查询不改引擎状态；
+* 多个头块/字段引用同一指令时字节只存一份（响应按 instr_id 去重）；
+* 80 对长值头把早期表项挤出 4096B 的表后，原指令仍可回查；
+* 300 对请求触发插入计数回绕（99 个头块 RIC>256），300 条引用端到端校验
+  仍指向原表项（以探测解码器还原的表项内容为准）。
 
 ## 页面操作：手工复现一次阻塞
 
@@ -85,18 +132,20 @@ PYTHONPATH=. python3 examples/reproduce_blocking.py  # 端到端阻塞复现脚�
 | `POST /api/encoder/pause` / `/resume` | 暂停/恢复编码器指令流 |
 | `POST /api/budget` `{budget}` | 运行中调整每拍额度 |
 | `POST /api/sample/blocking` | 一键载入阻塞复现样例 |
+| `GET  /api/header_block/<sid>/entries?tick=N` | 表项来源查询：已收齐头块的动态表引用 → 创建各表项的指令（字节范围/拍末已收/收齐拍/淘汰状态） |
 | `GET  /api/decode?kind=header|encoder|decoder&hex=...` | QPACK 字节解析 |
 
 ## 目录结构
 
 ```
 app/
-  engine.py          # 模拟引擎：会话、入队、逐拍调度、阻塞/恢复、反馈闭环
+  engine.py          # 模拟引擎：会话、入队、逐拍调度、阻塞/恢复、反馈闭环、指令档案账本
+  provenance.py      # 表项来源查询：RIC 回绕还原、引用提取、按拍组装视图
   qpack_inspect.py   # 展示用 QPACK 字节解析（无 Huffman 解码，只标注）
   server.py          # Flask 路由
   templates/index.html
   static/app.js, style.css
-tests/               # 14 项自测
+tests/               # 29 项自测
 examples/reproduce_blocking.py
 Dockerfile, docker-compose.yml, requirements.txt
 ```
@@ -105,8 +154,12 @@ Dockerfile, docker-compose.yml, requirements.txt
 
 - 单进程内存态、单会话：刷新/多用户共享同一状态；后续可加 session 隔离或持久化。
 - 调度策略是固定的全局流顺序，未实现优先级帧、流级流量窗口；目标是教学可解释，不是真实网卡调度。
-- 解析器不做 Huffman 解压，字符串以 hex + 长度标注（教学定位，避免再造一个完整解码器）。
-- 动态表容量固定 4096 字节（`engine.TABLE_CAPACITY`），暂未在开场表单暴露。
+- 解析器不做 Huffman 解压，字符串以 hex + 长度标注（表项内容则由探测解码器精确还原）。
+- 动态表容量固定 4096 字节（`engine.TABLE_CAPACITY`），暂未在开场表单暴露；
+  淘汰模型假定容量不变（本模拟台不会中途改容量）。
+- 表项淘汰模型按编码器侧完整插入序列推演，用“到所选拍末解码器已完成插入数”
+  对照；若探测解码器意外失败则降级为“未知”，不影响其余查询。
 - 未模拟连接关闭、`cancel_stream` 的 UI 入口（引擎依赖的 pylsqpack 已提供该原语，接线即可）。
+- 来源查询面板为单头块视图；暂不支持并排比较两个头块，或导出某拍的完整指令清单。
 - 沙箱环境无 Docker daemon，Dockerfile 已用等价的 flask 启动命令在本地验证；
   首次 `docker compose build` 需能访问 PyPI 拉取 manylinux wheel。

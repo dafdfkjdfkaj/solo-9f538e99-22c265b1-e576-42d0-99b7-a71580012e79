@@ -10,6 +10,7 @@ import threading
 from flask import Flask, jsonify, render_template, request
 
 from . import engine
+from . import provenance
 from . import qpack_inspect as qi
 
 app = Flask(__name__)
@@ -123,6 +124,29 @@ def sample_blocking():
             "样例已载入：恢复编码器流并继续推进，即可看到 blocked-a 表项到齐后交付；"
             "把开场 max_blocked 调大后可再加入相同请求观察更多并发阻塞流")
         return jsonify(STATE.to_dict())
+
+
+@app.get("/api/header_block/<int:stream_id>/entries")
+def header_block_entries(stream_id: int):
+    """表项来源查询：已收齐头块的动态表引用 → 创建各表项的编码器指令。
+
+    ?tick=N 任选一拍取数（头块收齐拍 ≤ N ≤ 最新已结束拍）；只读快照，
+    推进模拟不影响回查结果。
+    """
+    with _LOCK:
+        state = _require_state()
+        raw_tick = request.args.get("tick")
+        if raw_tick is None:
+            return jsonify({"error": "缺少 tick 参数（头块收齐拍 ≤ tick ≤ 最新已结束拍）"}), 400
+        try:
+            tick = int(raw_tick)
+        except ValueError:
+            return jsonify({"error": "tick 必须是整数"}), 400
+        try:
+            view = provenance.build_view(state, stream_id, tick)
+        except provenance.ProvenanceError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(view)
 
 
 @app.get("/api/decode")

@@ -71,6 +71,22 @@
     </table>
   </section>
 
+  <!-- 4b. 头块表项来源查询 -->
+  <section class="card" id="provenance-card" hidden>
+    <h2>4b. 头块表项来源 —— 还缺哪段编码器指令</h2>
+    <div id="prov-summary" class="small"></div>
+    <div class="row wrap" style="margin-top:8px">
+      <label>观察拍（头块收齐拍 ≤ 拍 ≤ 最新已结束拍）
+        <select id="prov-tick"></select>
+      </label>
+      <button id="prov-query" class="primary">按所选拍查询</button>
+      <span id="prov-note" class="hint" style="align-self:center"></span>
+    </div>
+    <div id="prov-result"></div>
+    <p class="hint">查询只读快照：面板开着也可以继续推进模拟，结果仍按所选拍取数；
+      指令未收齐标“未入表”，收齐才显示收齐拍；表项后来被淘汰也能查到原指令字节。</p>
+  </section>
+
   <!-- 5. 待发字节队列 -->
   <section class="card">
     <h2>5. 各流待发字节队列（共享额度，流内保序）</h2>
